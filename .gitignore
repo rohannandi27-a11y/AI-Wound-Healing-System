@@ -1,0 +1,15 @@
+# Python virtual environment
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local runtime SQLite database & uploaded images
+# (Synthetic demo data is auto-generated on first run)
+data/
+
+# macOS
+.DS_Store

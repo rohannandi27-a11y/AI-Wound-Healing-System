@@ -1,0 +1,7 @@
+streamlit>=1.40.0
+opencv-python-headless>=4.10.0
+numpy>=1.26.0
+pillow>=10.0.0
+plotly>=5.20.0
+fpdf2>=2.7.9
+pytest>=8.0.0
