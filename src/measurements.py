@@ -2,10 +2,11 @@
 Wound Measurement Module for WoundAI.
 
 Uses NumPy and OpenCV contour geometry to compute pixel-based and
-optional physically calibrated (cm / cm²) wound dimensions.
+optional physically calibrated (cm / cm²) wound dimensions from the
+segmented wound mask only.
 """
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import cv2
 import numpy as np
@@ -16,13 +17,20 @@ def measure_wound(
     contour: Optional[np.ndarray] = None,
     reference_cm: Optional[float] = None,
     reference_px: Optional[float] = None,
-) -> Dict[str, Optional[float]]:
+    confident: bool = True,
+    uncertainty_note: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Calculate wound area, perimeter, max width, and max height from a binary mask.
 
-    If both `reference_cm` and `reference_px` are positive, also computes
-    physical measurements in cm and cm².
+    Only non-zero pixels inside `mask` are measured.
+    Physical measurements (cm / cm²) are computed ONLY when valid positive
+    calibration (`reference_cm > 0` and `reference_px > 0`) is provided.
+    Uncertain segmentations are clearly labelled via `uncertain` and `uncertainty_note`.
     """
+    is_uncertain = not bool(confident)
+    note = uncertainty_note if is_uncertain else None
+
     if mask is None or np.count_nonzero(mask) == 0:
         return {
             "area_px": 0.0,
@@ -35,13 +43,16 @@ def measure_wound(
             "perimeter_cm": None,
             "width_cm": None,
             "height_cm": None,
+            "uncertain": True,
+            "uncertainty_note": note or "No wound mask pixels detected.",
         }
 
-    # Area in pixels² by counting non-zero mask pixels
-    area_px = float(np.count_nonzero(mask))
+    # Ensure strictly binary mask so only the segmented wound region is counted
+    binary_mask = np.where(mask > 0, 255, 0).astype(np.uint8)
+    area_px = float(np.count_nonzero(binary_mask))
 
     if contour is None:
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return {
                 "area_px": 0.0,
@@ -54,6 +65,8 @@ def measure_wound(
                 "perimeter_cm": None,
                 "width_cm": None,
                 "height_cm": None,
+                "uncertain": True,
+                "uncertainty_note": note or "No valid wound contour found.",
             }
         contour = max(contours, key=cv2.contourArea)
 
@@ -93,6 +106,8 @@ def measure_wound(
         "perimeter_cm": round(perimeter_cm, 3) if perimeter_cm is not None else None,
         "width_cm": round(width_cm, 3) if width_cm is not None else None,
         "height_cm": round(height_cm, 3) if height_cm is not None else None,
+        "uncertain": is_uncertain,
+        "uncertainty_note": note,
     }
 
 
@@ -101,8 +116,9 @@ def calculate_percentage_reduction(initial_area: float, current_area: float) -> 
     Calculate percentage area reduction using:
         ((Initial Area - Current Area) / Initial Area) * 100
 
-    Positive values indicate wound shrinkage (healing).
-    Negative values indicate wound expansion.
+    Positive values indicate geometric area shrinkage.
+    Negative values indicate geometric area expansion.
+    Note: Surface area reduction is a geometric metric, not a clinical healing percentage.
     """
     if initial_area is None or initial_area <= 0:
         return None

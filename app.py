@@ -36,7 +36,11 @@ from src.image_processing import (
 )
 from src.measurements import calculate_percentage_reduction, measure_wound
 from src.report_generator import generate_wound_pdf_report
-from src.sample_data import generate_synthetic_wound_image, load_synthetic_demo_data
+from src.sample_data import (
+    generate_controlled_followup_pair,
+    generate_synthetic_wound_image,
+    load_synthetic_demo_data,
+)
 
 # ---------------------------------------------------------------------------
 # Page Configuration & Light Healthcare Theme CSS
@@ -384,12 +388,12 @@ def render_dashboard() -> None:
 def render_new_wound_analysis() -> None:
     st.subheader("New Wound Analysis")
     st.markdown(
-        '<span class="badge-tech">Image Processing: OpenCV Color & Contour Segmentation (Non-AI)</span>',
+        '<span class="badge-tech">Image Processing: OpenCV Local-Contrast & GrabCut Segmentation (Non-AI)</span>',
         unsafe_allow_html=True,
     )
     st.caption(
-        "Upload a wound photograph (JPG, JPEG, PNG) or test with a synthetic sample image. "
-        "Automatic segmentation uses OpenCV color-space thresholding and contour detection."
+        "Upload a wound photograph from any visible skin region (hands, arms, legs, feet, knees, etc.) "
+        "or test with a synthetic sample image. OpenCV isolates the wound relative to local surrounding skin."
     )
 
     col_meta, col_upload = st.columns([1, 1.2])
@@ -499,6 +503,10 @@ def render_new_wound_analysis() -> None:
         with img_c2:
             st.image(processed_rgb, caption=f"Segmented Boundary ({seg_mode})", use_container_width=True)
 
+        if seg_result.get("confidence_score") is not None:
+            conf_pct = int(round(float(seg_result["confidence_score"]) * 100))
+            st.caption(f"Segmentation Confidence Score: **{conf_pct}%** ({seg_result['method']})")
+
         if seg_result["warning"]:
             st.warning(seg_result["warning"])
 
@@ -559,7 +567,15 @@ def render_new_wound_analysis() -> None:
         contour=seg_result["contour"],
         reference_cm=ref_cm if enable_cal else None,
         reference_px=ref_px if enable_cal else None,
+        confident=bool(seg_result.get("confident", True)),
+        uncertainty_note=seg_result.get("warning"),
     )
+
+    if meas.get("uncertain"):
+        st.warning(
+            "**Uncertain Measurement:** Automatic segmentation confidence is low. "
+            "Please verify the boundary or switch to **Manual Boundary Correction**."
+        )
 
     m1, m2, m3, m4 = st.columns(4)
     with m1:
@@ -692,7 +708,121 @@ def render_healing_progress() -> None:
 # 4. IMAGE COMPARISON
 # ===========================================================================
 def render_image_comparison() -> None:
-    st.subheader("Before & After Image Comparison")
+    st.subheader("Initial vs Follow-up Image Comparison")
+    comp_mode = st.radio(
+        "Comparison Source",
+        ["Compare Saved Observations", "Upload Initial & Follow-up Pair"],
+        horizontal=True,
+    )
+
+    if comp_mode == "Upload Initial & Follow-up Pair":
+        st.caption(
+            "Upload an initial photograph and a follow-up photograph of the same wound, "
+            "or load the controlled synthetic ~50% area reduction pair for demonstration."
+        )
+        up1, up2 = st.columns(2)
+        with up1:
+            init_file = st.file_uploader(
+                "Upload Initial Wound Photograph",
+                type=["jpg", "jpeg", "png"],
+                key="comp_init_upload",
+            )
+        with up2:
+            follow_file = st.file_uploader(
+                "Upload Follow-up Wound Photograph",
+                type=["jpg", "jpeg", "png"],
+                key="comp_follow_upload",
+            )
+
+        use_ctrl_pair = st.checkbox(
+            "Use Controlled Synthetic ~50% Reduction Demo Pair (Not Real Clinical Data)",
+            value=(init_file is None and follow_file is None),
+        )
+        sensitivity = st.slider("Segmentation Sensitivity", 10, 90, 52, key="comp_sens")
+
+        if init_file is not None and follow_file is not None:
+            try:
+                init_rgb = load_image_from_bytes(init_file.getvalue())
+                follow_rgb = load_image_from_bytes(follow_file.getvalue())
+            except ValueError as err:
+                st.error(str(err))
+                return
+        elif use_ctrl_pair:
+            init_rgb, follow_rgb = generate_controlled_followup_pair()
+            st.markdown(
+                '<span class="badge-synthetic">SYNTHETIC DEMONSTRATION PAIR (NOT REAL CLINICAL DATA)</span>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.info("Upload both an initial and follow-up photograph above, or enable the synthetic demo pair.")
+            return
+
+        seg_init = segment_wound_auto(init_rgb, sensitivity=sensitivity)
+        seg_follow = segment_wound_auto(follow_rgb, sensitivity=sensitivity)
+
+        ov_init = create_overlay_image(init_rgb, seg_init["mask"], seg_init["contour"])
+        ov_follow = create_overlay_image(follow_rgb, seg_follow["mask"], seg_follow["contour"])
+
+        m_init = measure_wound(
+            seg_init["mask"],
+            seg_init["contour"],
+            confident=bool(seg_init.get("confident", True)),
+            uncertainty_note=seg_init.get("warning"),
+        )
+        m_follow = measure_wound(
+            seg_follow["mask"],
+            seg_follow["contour"],
+            confident=bool(seg_follow.get("confident", True)),
+            uncertainty_note=seg_follow.get("warning"),
+        )
+
+        b_area = float(m_init["area_px"])
+        a_area = float(m_follow["area_px"])
+        pct = calculate_percentage_reduction(b_area, a_area)
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            _render_metric_card(
+                "Initial Wound Area",
+                f"{b_area:.0f} px²",
+                "Uncertain boundary" if m_init["uncertain"] else "Segmented mask",
+                "blue",
+            )
+        with c2:
+            _render_metric_card(
+                "Follow-up Wound Area",
+                f"{a_area:.0f} px²",
+                "Uncertain boundary" if m_follow["uncertain"] else "Segmented mask",
+                "teal",
+            )
+        with c3:
+            if pct is None:
+                _render_metric_card("Percentage Change", "—", "Initial area is 0", "default")
+            elif pct >= 0:
+                _render_metric_card("Area Reduction", f"{pct:.1f}%", "Geometric surface area decrease", "lavender")
+            else:
+                _render_metric_card("Area Increase", f"+{abs(pct):.1f}%", "Geometric surface area increase", "default")
+
+        if m_init["uncertain"] or m_follow["uncertain"]:
+            st.warning(
+                "One or both segmentations have low confidence. Verify the boundaries below before relying on the percentage change."
+            )
+
+        st.info(
+            "**Note:** Surface area percentage reduction (`((Initial - Current) / Initial) × 100`) is a "
+            "geometric measurement only. For example, a 50% area reduction does **not** mean the wound is "
+            "medically healed by 50%."
+        )
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            st.image(init_rgb, caption="Initial Photograph (Original)", use_container_width=True)
+            st.image(ov_init, caption=f"Initial Segmented Boundary ({b_area:.0f} px²)", use_container_width=True)
+        with col_r:
+            st.image(follow_rgb, caption="Follow-up Photograph (Original)", use_container_width=True)
+            st.image(ov_follow, caption=f"Follow-up Segmented Boundary ({a_area:.0f} px²)", use_container_width=True)
+        return
+
     unique_wounds = get_unique_wounds()
     if not unique_wounds:
         st.info("No wound records available for comparison.")
@@ -863,9 +993,10 @@ def render_reports_and_history() -> None:
         st.markdown(
             """
             - **Image Processing (OpenCV):** Wound segmentation uses classical computer vision
-              (LAB `a`-channel redness thresholding, HSV saturation filtering, Gaussian blur,
-              morphological open/close, and contour detection). It does **not** use a trained
-              neural network. Users can always switch to Manual Elliptical Boundary Correction.
+              (gray-world lighting balance, CLAHE lightness normalization, local skin-relative
+              LAB/HSV anomaly scoring, contour ranking, and GrabCut boundary refinement). It does
+              **not** claim to be a clinically validated deep learning model, and users can always
+              switch to Manual Elliptical Boundary Correction.
             - **Geometry & Calibration (NumPy + OpenCV):** Area is counted in mask pixels (`px²`),
               perimeter via `cv2.arcLength`, and width/height via `cv2.boundingRect`. When a
               reference object length in cm and pixels is provided, values are scaled to `cm` and `cm²`.

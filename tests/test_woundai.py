@@ -12,7 +12,6 @@ from src.database import (
     get_all_observations,
     get_wound_observations,
     init_db,
-    save_observation,
 )
 from src.estimator import estimate_healing_timeline
 from src.image_processing import (
@@ -23,7 +22,11 @@ from src.image_processing import (
 )
 from src.measurements import calculate_percentage_reduction, measure_wound
 from src.report_generator import generate_wound_pdf_report
-from src.sample_data import generate_synthetic_wound_image, load_synthetic_demo_data
+from src.sample_data import (
+    generate_controlled_followup_pair,
+    generate_synthetic_wound_image,
+    load_synthetic_demo_data,
+)
 
 
 def test_invalid_image_upload_raises_value_error():
@@ -49,6 +52,90 @@ def test_valid_image_upload_and_auto_segmentation():
     assert overlay.shape == loaded.shape
 
 
+def test_segmentation_avoids_surrounding_skin_across_limb_backgrounds():
+    """
+    Simulate wounds on different body locations (limb + non-skin background)
+    and verify the mask isolates the wound rather than selecting the whole skin region.
+    """
+    for seed, rx, ry in [(10, 55, 40), (20, 45, 30), (30, 65, 45)]:
+        img = generate_synthetic_wound_image(
+            width=480,
+            height=360,
+            rx=rx,
+            ry=ry,
+            seed=seed,
+            include_limb_background=True,
+        )
+        seg = segment_wound_auto(img, sensitivity=52)
+        assert seg["contour"] is not None
+        mask_area = np.count_nonzero(seg["mask"])
+        expected_wound_area = np.pi * rx * ry
+        # Mask must stay close to the wound, NOT expand to the whole limb (~60,000+ px)
+        assert expected_wound_area * 0.4 < mask_area < expected_wound_area * 2.2
+
+
+def test_small_cut_on_finger_does_not_select_finger():
+    """
+    Simulate a narrow finger against a neutral desk background with a small/minor cut.
+    Verify that segmentation isolates the small cut rather than the entire finger.
+    """
+    import cv2
+
+    width, height = 480, 360
+    img = np.full((height, width, 3), (232, 236, 240), dtype=np.uint8)
+    # Draw a narrow finger (~18% of image)
+    cv2.ellipse(img, (240, 210), (52, 145), 5, 0, 360, (224, 184, 160), -1)
+    # Draw a small thin cut on the finger (~250-400 px)
+    cv2.ellipse(img, (242, 175), (16, 4), -12, 0, 360, (155, 42, 48), -1)
+    img = cv2.GaussianBlur(img, (3, 3), 0)
+
+    seg = segment_wound_auto(img, sensitivity=50)
+    assert seg["contour"] is not None
+    mask_area = np.count_nonzero(seg["mask"])
+    # Finger area is ~23,600 px; cut is ~200-450 px. Must NOT select the finger.
+    assert 80 <= mask_area <= 1200
+
+
+def test_segmentation_handles_lighting_and_skin_tones():
+    """Test segmentation under dim, bright, warm lighting and light/medium/dark skin tones."""
+    skin_tones = [
+        (235, 202, 178),  # Light
+        (195, 148, 118),  # Medium
+        (135, 92, 70),    # Darker
+    ]
+    for idx, skin in enumerate(skin_tones):
+        base = generate_synthetic_wound_image(
+            rx=60,
+            ry=44,
+            seed=50 + idx,
+            skin_rgb=skin,
+            include_limb_background=True,
+        )
+        # Dim lighting & warm cast variants
+        dim = np.clip(base.astype(np.float32) * 0.65, 0, 255).astype(np.uint8)
+        warm = np.clip(base.astype(np.float32) * np.array([1.1, 1.0, 0.85]), 0, 255).astype(np.uint8)
+
+        for variant in (base, dim, warm):
+            seg = segment_wound_auto(variant, sensitivity=55)
+            assert seg["contour"] is not None
+            area = np.count_nonzero(seg["mask"])
+            assert 1500 < area < 25000
+
+
+def test_uncertain_measurement_labelled_on_blank_skin():
+    """A uniform skin image with no wound should be flagged as uncertain."""
+    blank_skin = np.full((300, 400, 3), (220, 185, 162), dtype=np.uint8)
+    seg = segment_wound_auto(blank_skin, sensitivity=50)
+    meas = measure_wound(
+        seg["mask"],
+        seg["contour"],
+        confident=bool(seg.get("confident", True)),
+        uncertainty_note=seg.get("warning"),
+    )
+    assert seg["confident"] is False
+    assert meas["uncertain"] is True
+
+
 def test_manual_ellipse_and_calibrated_measurement():
     synth = generate_synthetic_wound_image(width=400, height=300, rx=50, ry=40, seed=22)
     seg = segment_wound_manual_ellipse(synth, 50, 50, 25, 25, 0)
@@ -58,11 +145,26 @@ def test_manual_ellipse_and_calibrated_measurement():
     # 40 px = 1.0 cm
     meas = measure_wound(seg["mask"], seg["contour"], reference_cm=1.0, reference_px=40.0)
     assert meas["calibrated"] is True
+    assert meas["uncertain"] is False
     assert meas["area_px"] > 0
     assert meas["area_cm2"] is not None and meas["area_cm2"] > 0
     assert meas["perimeter_px"] > 0
     assert meas["width_px"] > 0
     assert meas["height_px"] > 0
+
+
+def test_controlled_followup_pair_approx_50_percent_reduction():
+    """Verify initial vs follow-up comparison on controlled synthetic ~50% smaller wound."""
+    init_img, follow_img = generate_controlled_followup_pair()
+    seg_init = segment_wound_auto(init_img, sensitivity=52)
+    seg_follow = segment_wound_auto(follow_img, sensitivity=52)
+
+    m_init = measure_wound(seg_init["mask"], seg_init["contour"])
+    m_follow = measure_wound(seg_follow["mask"], seg_follow["contour"])
+
+    pct_red = calculate_percentage_reduction(m_init["area_px"], m_follow["area_px"])
+    assert pct_red is not None
+    assert 38.0 <= pct_red <= 62.0
 
 
 def test_percentage_reduction_and_estimator():
@@ -95,10 +197,10 @@ def test_database_persistence_and_pdf_report(tmp_path: Path):
     init_db(db_path=db_path, images_dir=img_dir)
 
     inserted = load_synthetic_demo_data(db_path=db_path, images_dir=img_dir, only_if_empty=True)
-    assert inserted == 7
+    assert inserted == 9
 
     all_obs = get_all_observations(db_path=db_path)
-    assert len(all_obs) == 7
+    assert len(all_obs) == 9
 
     p1_obs = get_wound_observations("DEMO-P01", "WND-01", db_path=db_path)
     assert len(p1_obs) == 4
