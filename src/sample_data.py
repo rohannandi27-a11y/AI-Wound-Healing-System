@@ -19,8 +19,16 @@ from src.database import (
     get_all_observations,
     save_observation,
 )
-from src.image_processing import create_overlay_image, segment_wound_auto
-from src.measurements import measure_wound
+from src.image_processing import (
+    compute_wound_redness_score,
+    create_overlay_image,
+    segment_wound_auto,
+)
+from src.measurements import (
+    calculate_percentage_reduction,
+    compute_monitoring_status,
+    measure_wound,
+)
 
 
 def generate_synthetic_wound_image(
@@ -190,6 +198,7 @@ def load_synthetic_demo_data(
     )
 
     inserted = 0
+    history_tracker = {}
     for patient_id, wound_id, category, days_ago, rx, ry, seed, limb_bg in demo_series:
         obs_date = (today - timedelta(days=days_ago)).isoformat()
         orig_rgb = generate_synthetic_wound_image(
@@ -197,6 +206,7 @@ def load_synthetic_demo_data(
         )
         seg = segment_wound_auto(orig_rgb, sensitivity=52)
         proc_rgb = create_overlay_image(orig_rgb, seg["mask"], seg["contour"])
+        red_info = compute_wound_redness_score(orig_rgb, seg["mask"])
         meas = measure_wound(
             seg["mask"],
             contour=seg["contour"],
@@ -204,6 +214,30 @@ def load_synthetic_demo_data(
             reference_px=ref_px,
             confident=bool(seg.get("confident", True)),
             uncertainty_note=seg.get("warning"),
+            redness_score=float(red_info["redness_score"]),
+            quality_warning=red_info.get("quality_warning"),
+        )
+
+        key = (patient_id, wound_id)
+        if key not in history_tracker:
+            pct_red = None
+            red_chg = None
+            history_tracker[key] = (meas["area_px"], meas["redness_score"])
+        else:
+            init_a, prev_r = history_tracker[key]
+            pct_red = calculate_percentage_reduction(init_a, meas["area_px"])
+            red_chg = (
+                meas["redness_score"] - prev_r
+                if meas["redness_score"] is not None and prev_r is not None
+                else None
+            )
+            history_tracker[key] = (init_a, meas["redness_score"])
+
+        mon = compute_monitoring_status(
+            area_pct_reduction=pct_red,
+            redness_score=meas["redness_score"],
+            redness_change=red_chg,
+            uncertain=bool(meas.get("uncertain")),
         )
         save_observation(
             patient_id=patient_id,
@@ -215,6 +249,7 @@ def load_synthetic_demo_data(
             processed_rgb=proc_rgb,
             segmentation_method=str(seg["method"]),
             is_synthetic=True,
+            monitoring_status=mon["status"],
             db_path=db_path,
             images_dir=images_dir,
         )

@@ -49,6 +49,8 @@ def init_db(
                 width_cm REAL,
                 height_cm REAL,
                 segmentation_method TEXT,
+                redness_score REAL,
+                monitoring_status TEXT,
                 is_synthetic INTEGER NOT NULL DEFAULT 0,
                 original_image_path TEXT NOT NULL,
                 processed_image_path TEXT NOT NULL,
@@ -56,6 +58,14 @@ def init_db(
             )
             """
         )
+        # Safe schema migration for existing databases without losing records
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(observations)").fetchall()
+        }
+        if "redness_score" not in existing_cols:
+            conn.execute("ALTER TABLE observations ADD COLUMN redness_score REAL")
+        if "monitoring_status" not in existing_cols:
+            conn.execute("ALTER TABLE observations ADD COLUMN monitoring_status TEXT")
         conn.commit()
 
 
@@ -78,6 +88,7 @@ def save_observation(
     processed_rgb: np.ndarray,
     segmentation_method: str = "OpenCV Automatic Color & Contour Segmentation",
     is_synthetic: bool = False,
+    monitoring_status: Optional[str] = None,
     db_path: Path = DEFAULT_DB_PATH,
     images_dir: Path = DEFAULT_IMAGES_DIR,
 ) -> int:
@@ -96,9 +107,9 @@ def save_observation(
                 patient_id, wound_id, observation_date, wound_category,
                 area_px, perimeter_px, width_px, height_px,
                 calibrated, area_cm2, perimeter_cm, width_cm, height_cm,
-                segmentation_method, is_synthetic,
+                segmentation_method, redness_score, monitoring_status, is_synthetic,
                 original_image_path, processed_image_path, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 patient_id.strip(),
@@ -115,6 +126,8 @@ def save_observation(
                 measurements.get("width_cm"),
                 measurements.get("height_cm"),
                 segmentation_method,
+                measurements.get("redness_score"),
+                monitoring_status or measurements.get("monitoring_status"),
                 1 if is_synthetic else 0,
                 orig_path,
                 proc_path,

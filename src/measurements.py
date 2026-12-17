@@ -19,6 +19,8 @@ def measure_wound(
     reference_px: Optional[float] = None,
     confident: bool = True,
     uncertainty_note: Optional[str] = None,
+    redness_score: Optional[float] = None,
+    quality_warning: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Calculate wound area, perimeter, max width, and max height from a binary mask.
@@ -45,6 +47,8 @@ def measure_wound(
             "height_cm": None,
             "uncertain": True,
             "uncertainty_note": note or "No wound mask pixels detected.",
+            "redness_score": redness_score,
+            "quality_warning": quality_warning,
         }
 
     # Ensure strictly binary mask so only the segmented wound region is counted
@@ -67,6 +71,8 @@ def measure_wound(
                 "height_cm": None,
                 "uncertain": True,
                 "uncertainty_note": note or "No valid wound contour found.",
+                "redness_score": redness_score,
+                "quality_warning": quality_warning,
             }
         contour = max(contours, key=cv2.contourArea)
 
@@ -108,6 +114,69 @@ def measure_wound(
         "height_cm": round(height_cm, 3) if height_cm is not None else None,
         "uncertain": is_uncertain,
         "uncertainty_note": note,
+        "redness_score": redness_score,
+        "quality_warning": quality_warning,
+    }
+
+
+def compute_monitoring_status(
+    area_pct_reduction: Optional[float] = None,
+    redness_score: Optional[float] = None,
+    redness_change: Optional[float] = None,
+    uncertain: bool = False,
+) -> Dict[str, str]:
+    """
+    Combine wound area trend and redness score into a non-diagnostic
+    educational monitoring status.
+
+    IMPORTANT: This is NOT a medically validated severity score and does NOT
+    diagnose infection or claim that healing will take longer.
+    """
+    if uncertain:
+        return {
+            "status": "Uncertain / Needs Review",
+            "reason": "Segmentation confidence is low; please verify the wound boundary.",
+        }
+
+    if area_pct_reduction is not None and area_pct_reduction < -5.0:
+        return {
+            "status": "Requires Attention",
+            "reason": "Measured wound area increased compared to the baseline observation.",
+        }
+
+    if redness_change is not None and redness_change >= 15.0:
+        return {
+            "status": "Requires Attention",
+            "reason": (
+                "Redness score increased noticeably since the previous observation "
+                "(not a diagnosis of infection)."
+            ),
+        }
+
+    if redness_score is not None and redness_score >= 65.0:
+        return {
+            "status": "Requires Attention",
+            "reason": (
+                "Elevated redness score observed (requires visual review; redness alone "
+                "does not prove infection or predict longer healing)."
+            ),
+        }
+
+    if area_pct_reduction is not None and area_pct_reduction >= 5.0:
+        return {
+            "status": "Improving Trend",
+            "reason": "Measured wound area has decreased with stable or low-to-moderate redness.",
+        }
+
+    if area_pct_reduction is None:
+        return {
+            "status": "Baseline Recorded",
+            "reason": "Single observation recorded; add a follow-up observation to track trends.",
+        }
+
+    return {
+        "status": "Stable / Monitoring",
+        "reason": "Measured wound area and redness are relatively unchanged.",
     }
 
 

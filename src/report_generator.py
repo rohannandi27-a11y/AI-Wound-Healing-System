@@ -89,6 +89,12 @@ def generate_wound_pdf_report(
             else "Percentage Area Reduction: N/A"
         ),
     ]
+    latest_redness = observations[-1].get("redness_score")
+    latest_status = observations[-1].get("monitoring_status")
+    if latest_redness is not None or latest_status:
+        red_str = f"{latest_redness:.1f}/100" if latest_redness is not None else "N/A"
+        stat_str = latest_status or "N/A"
+        summary_lines.append(f"Latest Redness Score: {red_str}    |    Monitoring Status: {stat_str}")
     if is_synthetic:
         summary_lines.append("Note: Contains SYNTHETIC DEMONSTRATION DATA (not real patient records).")
 
@@ -155,6 +161,11 @@ def generate_wound_pdf_report(
                 f"Max W x H: {obs['width_cm']:.2f} x {obs['height_cm']:.2f} cm"
             )
             pdf.cell(0, 5, _latin_safe(cm_line), ln=True)
+
+        if obs.get("redness_score") is not None or obs.get("monitoring_status"):
+            r_val = f"{obs['redness_score']:.1f}/100" if obs.get("redness_score") is not None else "N/A"
+            m_val = obs.get("monitoring_status") or "N/A"
+            pdf.cell(0, 5, _latin_safe(f"Redness Score: {r_val}   |   Status: {m_val}"), ln=True)
 
         orig_path = obs.get("original_image_path", "")
         proc_path = obs.get("processed_image_path", "")

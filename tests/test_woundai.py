@@ -6,21 +6,31 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from src.charts import build_healing_progress_figure, render_chart_image_pil
+from src.charts import (
+    build_healing_progress_figure,
+    build_redness_trend_figure,
+    render_chart_image_pil,
+)
 from src.database import (
     delete_observation,
     get_all_observations,
     get_wound_observations,
     init_db,
+    save_observation,
 )
 from src.estimator import estimate_healing_timeline
 from src.image_processing import (
+    compute_wound_redness_score,
     create_overlay_image,
     load_image_from_bytes,
     segment_wound_auto,
     segment_wound_manual_ellipse,
 )
-from src.measurements import calculate_percentage_reduction, measure_wound
+from src.measurements import (
+    calculate_percentage_reduction,
+    compute_monitoring_status,
+    measure_wound,
+)
 from src.report_generator import generate_wound_pdf_report
 from src.sample_data import (
     generate_controlled_followup_pair,
@@ -167,6 +177,137 @@ def test_controlled_followup_pair_approx_50_percent_reduction():
     assert 38.0 <= pct_red <= 62.0
 
 
+def test_redness_score_and_monitoring_status():
+    """Verify independent redness scoring (0-100) and monitoring indicator."""
+    synth = generate_synthetic_wound_image(rx=60, ry=44, seed=99)
+    seg = segment_wound_auto(synth, sensitivity=52)
+    mask_area_before = np.count_nonzero(seg["mask"])
+
+    red_info = compute_wound_redness_score(synth, seg["mask"])
+    assert 0.0 <= red_info["redness_score"] <= 100.0
+    assert red_info["redness_score"] > 20.0
+    # Redness analysis must never alter the segmented mask
+    assert np.count_nonzero(seg["mask"]) == mask_area_before
+
+    # Overexposed image should trigger a quality warning
+    bright = np.full((200, 200, 3), 250, dtype=np.uint8)
+    mask_box = np.zeros((200, 200), dtype=np.uint8)
+    mask_box[60:140, 60:140] = 255
+    bright_info = compute_wound_redness_score(bright, mask_box)
+    assert bright_info["quality_warning"] is not None
+
+    mon_att = compute_monitoring_status(area_pct_reduction=10.0, redness_score=72.0)
+    assert mon_att["status"] == "Requires Attention"
+
+    mon_imp = compute_monitoring_status(area_pct_reduction=25.0, redness_score=40.0, redness_change=-5.0)
+    assert mon_imp["status"] == "Improving Trend"
+
+
+def test_estimator_cases_a_b_c_and_non_decreasing():
+    """Verify Case A (1 obs), Case B (2 obs), Case C (3+ obs), increasing, and unchanged."""
+    # CASE A: 1 observation
+    est_a = estimate_healing_timeline(dates=["2026-11-01"], areas=[10.0], redness_scores=[55.0])
+    assert est_a["case"] == "CASE_A_SINGLE"
+    assert est_a["reliable"] is False
+    assert est_a["estimated_target_date"] is None
+    assert "Insufficient data" in est_a["message"]
+
+    # CASE B: 2 observations (decreasing -> low-confidence provisional estimate)
+    est_b = estimate_healing_timeline(
+        dates=["2026-11-01", "2026-11-05"],
+        areas=[10.0, 6.0],
+        redness_scores=[60.0, 50.0],
+    )
+    assert est_b["case"] == "CASE_B_TWO"
+    assert est_b["reliable"] is True
+    assert "LOW-CONFIDENCE" in est_b["confidence_label"]
+    assert est_b["redness_change"] == -10.0
+    assert est_b["days_remaining"] == 6
+
+    # CASE C: 3+ observations (decreasing)
+    est_c = estimate_healing_timeline(
+        dates=["2026-11-01", "2026-11-05", "2026-11-09", "2026-11-13"],
+        areas=[10.0, 8.0, 6.0, 4.0],
+        target_area=0.0,
+        redness_scores=[65.0, 55.0, 48.0, 40.0],
+    )
+    assert est_c["case"] == "CASE_C_MULTI"
+    assert est_c["reliable"] is True
+    assert est_c["days_remaining"] == 8
+    assert est_c["redness_change"] == -25.0
+
+    # Increasing area -> no healing date invented
+    est_inc = estimate_healing_timeline(
+        dates=["2026-11-01", "2026-11-05", "2026-11-09"],
+        areas=[4.0, 5.0, 6.5],
+    )
+    assert est_inc["reliable"] is False
+    assert est_inc["estimated_target_date"] is None
+
+    # Unchanged area -> no healing date invented
+    est_flat = estimate_healing_timeline(
+        dates=["2026-11-01", "2026-11-05", "2026-11-09"],
+        areas=[5.0, 5.0, 5.0],
+    )
+    assert est_flat["reliable"] is False
+    assert est_flat["estimated_target_date"] is None
+
+
+def test_database_migration_preserves_existing_records(tmp_path: Path):
+    """Ensure init_db safely migrates an older database schema without losing records."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy_woundai.db"
+    img_dir = tmp_path / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create legacy table without redness_score and monitoring_status
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                patient_id TEXT NOT NULL,
+                wound_id TEXT NOT NULL,
+                observation_date TEXT NOT NULL,
+                wound_category TEXT,
+                area_px REAL NOT NULL,
+                perimeter_px REAL NOT NULL,
+                width_px REAL NOT NULL,
+                height_px REAL NOT NULL,
+                calibrated INTEGER NOT NULL DEFAULT 0,
+                area_cm2 REAL,
+                perimeter_cm REAL,
+                width_cm REAL,
+                height_cm REAL,
+                segmentation_method TEXT,
+                is_synthetic INTEGER NOT NULL DEFAULT 0,
+                original_image_path TEXT NOT NULL,
+                processed_image_path TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO observations (
+                patient_id, wound_id, observation_date, wound_category,
+                area_px, perimeter_px, width_px, height_px,
+                original_image_path, processed_image_path, created_at
+            ) VALUES ('OLD-P1', 'WND-1', '2026-10-01', 'Cut', 500, 90, 25, 20, 'a.png', 'b.png', '2026-10-01T10:00:00')
+            """
+        )
+        conn.commit()
+
+    # Run init_db (should migrate safely and keep the legacy row)
+    init_db(db_path=db_path, images_dir=img_dir)
+    rows = get_all_observations(db_path=db_path)
+    assert len(rows) == 1
+    assert rows[0]["patient_id"] == "OLD-P1"
+    assert "redness_score" in rows[0]
+    assert "monitoring_status" in rows[0]
+
+
 def test_percentage_reduction_and_estimator():
     assert calculate_percentage_reduction(100.0, 60.0) == 40.0
     assert calculate_percentage_reduction(100.0, 120.0) == -20.0
@@ -207,13 +348,17 @@ def test_database_persistence_and_pdf_report(tmp_path: Path):
 
     dates = [o["observation_date"] for o in p1_obs]
     areas = [o["area_cm2"] for o in p1_obs]
+    redness = [o["redness_score"] for o in p1_obs]
     fig = build_healing_progress_figure(dates, areas, unit_label="cm²")
     assert len(fig.data) == 1
+
+    red_fig = build_redness_trend_figure(dates, redness)
+    assert len(red_fig.data) == 1
 
     pil_chart = render_chart_image_pil(dates, areas, unit_label="cm²")
     assert pil_chart.size == (800, 380)
 
-    est = estimate_healing_timeline(dates, areas, target_area=0.0)
+    est = estimate_healing_timeline(dates, areas, target_area=0.0, redness_scores=redness)
     pdf_bytes = generate_wound_pdf_report("DEMO-P01", "WND-01", p1_obs, estimator_result=est)
     assert pdf_bytes.startswith(b"%PDF")
 

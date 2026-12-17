@@ -93,6 +93,63 @@ def build_healing_progress_figure(
     return fig
 
 
+def build_redness_trend_figure(
+    dates: List[str],
+    redness_scores: List[Optional[float]],
+    title: str = "Wound Redness Score Over Time (0–100)",
+) -> go.Figure:
+    """Create an interactive Plotly line graph for wound redness scores across dates."""
+    clean_dates = [d for d, r in zip(dates, redness_scores) if r is not None]
+    clean_scores = [float(r) for r in redness_scores if r is not None]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=clean_dates,
+            y=clean_scores,
+            mode="lines+markers",
+            name="Redness Score (0–100)",
+            line=dict(color="#E11D48", width=3),
+            marker=dict(
+                size=9,
+                color="#FB7185",
+                line=dict(color="#FFFFFF", width=2),
+            ),
+            fill="tozeroy",
+            fillcolor="rgba(251, 113, 133, 0.10)",
+            hovertemplate=(
+                "<b>Date:</b> %{x}<br>"
+                "<b>Redness Score:</b> %{y:.1f} / 100<extra></extra>"
+            ),
+        )
+    )
+
+    fig.update_layout(
+        title=dict(text=title, font=dict(size=16, color="#0F172A")),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        font=dict(family="sans-serif", size=12, color="#0F172A"),
+        xaxis=dict(
+            title="Observation Date",
+            showgrid=True,
+            gridcolor="#F1F5F9",
+            linecolor="#CBD5E1",
+            tickfont=dict(color="#334155"),
+        ),
+        yaxis=dict(
+            title="Redness Score (0–100)",
+            range=[0, 105],
+            showgrid=True,
+            gridcolor="#F1F5F9",
+            linecolor="#CBD5E1",
+            tickfont=dict(color="#334155"),
+        ),
+        margin=dict(l=55, r=25, t=60, b=50),
+        hovermode="x unified",
+    )
+    return fig
+
+
 def render_chart_image_pil(
     dates: List[str],
     areas: List[float],

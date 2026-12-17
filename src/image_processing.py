@@ -576,6 +576,88 @@ def create_overlay_image(
     return output
 
 
+def compute_wound_redness_score(
+    rgb_image: np.ndarray,
+    mask: np.ndarray,
+) -> Dict[str, object]:
+    """
+    Calculate an independent normalized wound redness score (0 to 100) using
+    LAB and HSV color spaces strictly inside the segmented wound mask.
+
+    IMPORTANT:
+    - Does NOT modify the segmented wound mask or physical wound area.
+    - Redness alone is NOT proof of infection or a predictor of healing duration.
+    """
+    if mask is None or np.count_nonzero(mask) < 20:
+        return {
+            "redness_score": 0.0,
+            "redness_label": "Insufficient Data",
+            "quality_warning": "Wound region is empty or too small (<20 px) for reliable redness analysis.",
+        }
+
+    mask_bool = mask > 0
+    lab = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2LAB)
+    l_ch, a_ch, _ = cv2.split(lab)
+
+    hsv = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2HSV)
+    h_ch, s_ch, _ = cv2.split(hsv)
+
+    mean_l = float(np.mean(l_ch[mask_bool]))
+    mean_a = float(np.mean(a_ch[mask_bool]))
+    mean_s = float(np.mean(s_ch[mask_bool]))
+
+    # Surrounding healthy skin ring baseline (helps normalize across skin tones)
+    height, width = rgb_image.shape[:2]
+    k_ring = max(9, (min(height, width) // 25) | 1)
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_ring, k_ring))
+    ring_mask = cv2.dilate(np.where(mask_bool, 255, 0).astype(np.uint8), ring_kernel, iterations=2)
+    ring_only = (ring_mask > 0) & (~mask_bool)
+    if np.any(ring_only):
+        ring_a = float(np.median(a_ch[ring_only]))
+        a_excess = max(0.0, mean_a - ring_a)
+    else:
+        a_excess = max(0.0, mean_a - 128.0)
+
+    # 1. LAB 'a' component (combines absolute redness above neutral and relative skin excess)
+    abs_a_norm = min(1.0, max(0.0, (mean_a - 128.0) / 42.0))
+    rel_a_norm = min(1.0, max(0.0, a_excess / 28.0))
+    lab_component = 0.6 * abs_a_norm + 0.4 * rel_a_norm
+
+    # 2. HSV red/pink hue fraction & saturation component
+    h_vals = h_ch[mask_bool]
+    red_hue_fraction = float(np.mean((h_vals <= 18) | (h_vals >= 160)))
+    sat_norm = min(1.0, max(0.0, mean_s / 180.0))
+    hsv_component = red_hue_fraction * (0.4 + 0.6 * sat_norm)
+
+    raw_score = (0.65 * lab_component + 0.35 * hsv_component) * 100.0
+    redness_score = round(float(np.clip(raw_score, 0.0, 100.0)), 1)
+
+    if redness_score >= 65.0:
+        redness_label = "Elevated Redness"
+    elif redness_score >= 30.0:
+        redness_label = "Moderate Redness"
+    else:
+        redness_label = "Low Redness"
+
+    quality_warning = None
+    if mean_l > 235.0:
+        quality_warning = (
+            "Image quality warning: wound region appears overexposed (glare); "
+            "redness score may be underestimated."
+        )
+    elif mean_l < 38.0:
+        quality_warning = (
+            "Image quality warning: wound region is very dark/underexposed; "
+            "redness score may be inaccurate."
+        )
+
+    return {
+        "redness_score": redness_score,
+        "redness_label": redness_label,
+        "quality_warning": quality_warning,
+    }
+
+
 def draw_calibration_line(
     rgb_image: np.ndarray,
     x1_pct: float,

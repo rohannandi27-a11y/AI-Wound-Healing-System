@@ -16,7 +16,7 @@ import pandas as pd
 import streamlit as st
 from PIL import Image
 
-from src.charts import build_healing_progress_figure
+from src.charts import build_healing_progress_figure, build_redness_trend_figure
 from src.database import (
     clear_synthetic_observations,
     delete_observation,
@@ -28,13 +28,18 @@ from src.database import (
 )
 from src.estimator import estimate_healing_timeline
 from src.image_processing import (
+    compute_wound_redness_score,
     create_overlay_image,
     draw_calibration_line,
     load_image_from_bytes,
     segment_wound_auto,
     segment_wound_manual_ellipse,
 )
-from src.measurements import calculate_percentage_reduction, measure_wound
+from src.measurements import (
+    calculate_percentage_reduction,
+    compute_monitoring_status,
+    measure_wound,
+)
 from src.report_generator import generate_wound_pdf_report
 from src.sample_data import (
     generate_controlled_followup_pair,
@@ -370,12 +375,15 @@ def render_dashboard() -> None:
         st.markdown("#### Recent Analyses")
         recent_rows = []
         for obs in all_obs[:6]:
+            red_val = f"{obs['redness_score']:.1f}" if obs.get("redness_score") is not None else "—"
             recent_rows.append(
                 {
                     "Date": obs["observation_date"],
                     "Patient": obs["patient_id"],
                     "Wound": obs["wound_id"],
                     "Area": _format_area(obs),
+                    "Redness": red_val,
+                    "Status": obs.get("monitoring_status") or "—",
                     "Type": "Synthetic Demo" if obs.get("is_synthetic") else "User Upload",
                 }
             )
@@ -562,6 +570,7 @@ def render_new_wound_analysis() -> None:
         )
         return
 
+    red_info = compute_wound_redness_score(rgb_image, seg_result["mask"])
     meas = measure_wound(
         seg_result["mask"],
         contour=seg_result["contour"],
@@ -569,12 +578,58 @@ def render_new_wound_analysis() -> None:
         reference_px=ref_px if enable_cal else None,
         confident=bool(seg_result.get("confident", True)),
         uncertainty_note=seg_result.get("warning"),
+        redness_score=float(red_info["redness_score"]),
+        quality_warning=red_info.get("quality_warning"),
+    )
+
+    # Compare against prior observations of the same wound (if any) for monitoring status
+    existing_series = (
+        get_wound_observations(patient_id.strip(), wound_id.strip())
+        if patient_id.strip() and wound_id.strip()
+        else []
+    )
+    pct_vs_init = None
+    red_vs_prev = None
+    if existing_series:
+        init_area_px = float(existing_series[0]["area_px"])
+        pct_vs_init = calculate_percentage_reduction(init_area_px, float(meas["area_px"]))
+        prev_red = existing_series[-1].get("redness_score")
+        if prev_red is not None:
+            red_vs_prev = float(red_info["redness_score"]) - float(prev_red)
+
+    mon = compute_monitoring_status(
+        area_pct_reduction=pct_vs_init,
+        redness_score=float(red_info["redness_score"]),
+        redness_change=red_vs_prev,
+        uncertain=bool(meas.get("uncertain")),
     )
 
     if meas.get("uncertain"):
         st.warning(
             "**Uncertain Measurement:** Automatic segmentation confidence is low. "
             "Please verify the boundary or switch to **Manual Boundary Correction**."
+        )
+    if red_info.get("quality_warning"):
+        st.warning(str(red_info["quality_warning"]))
+
+    st.markdown("##### Combined Wound Monitoring Indicator (Non-Diagnostic)")
+    ind1, ind2, ind3 = st.columns(3)
+    with ind1:
+        area_disp = f"{meas['area_cm2']:.2f} cm²" if meas["calibrated"] else f"{meas['area_px']:.0f} px²"
+        _render_metric_card("1. Measured Wound Area", area_disp, "Physical/pixel mask area", "teal")
+    with ind2:
+        _render_metric_card(
+            "2. Redness Score (0–100)",
+            f"{red_info['redness_score']:.1f} / 100",
+            str(red_info["redness_label"]),
+            "lavender",
+        )
+    with ind3:
+        _render_metric_card(
+            "3. Monitoring Status",
+            mon["status"],
+            mon["reason"],
+            "blue",
         )
 
     m1, m2, m3, m4 = st.columns(4)
@@ -608,6 +663,7 @@ def render_new_wound_analysis() -> None:
             processed_rgb=processed_rgb,
             segmentation_method=str(seg_result["method"]),
             is_synthetic=is_synthetic_upload,
+            monitoring_status=mon["status"],
         )
         st.success(
             f"Saved Observation #{rec_id} for **{patient_id} | {wound_id}** on **{obs_date.isoformat()}**."
@@ -636,11 +692,22 @@ def render_healing_progress() -> None:
         )
 
     dates, areas, unit_label = _get_series_for_wound(observations)
+    redness_scores = [o.get("redness_score") for o in observations]
     initial_area = areas[0]
     latest_area = areas[-1]
     pct_reduction = calculate_percentage_reduction(initial_area, latest_area)
 
-    c1, c2, c3, c4 = st.columns(4)
+    valid_red = [float(r) for r in redness_scores if r is not None]
+    latest_red = valid_red[-1] if valid_red else None
+    red_change = round(valid_red[-1] - valid_red[0], 1) if len(valid_red) >= 2 else None
+
+    mon = compute_monitoring_status(
+        area_pct_reduction=pct_reduction,
+        redness_score=latest_red,
+        redness_change=red_change,
+    )
+
+    c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         _render_metric_card("Initial Wound Area", f"{initial_area:.2f} {unit_label}", dates[0], "blue")
     with c2:
@@ -653,7 +720,13 @@ def render_healing_progress() -> None:
         else:
             _render_metric_card("Area Increased", f"+{abs(pct_reduction):.1f}%", "Measured area increased", "default")
     with c4:
-        _render_metric_card("Observations", str(len(observations)), "Recorded dates", "default")
+        if latest_red is not None:
+            chg_txt = f"{red_change:+.1f} vs initial" if red_change is not None else "Single reading"
+            _render_metric_card("Redness Score", f"{latest_red:.1f} / 100", chg_txt, "lavender")
+        else:
+            _render_metric_card("Redness Score", "—", "Not recorded", "default")
+    with c5:
+        _render_metric_card("Monitoring Status", mon["status"], f"{len(observations)} obs.", "default")
 
     if pct_reduction is not None and pct_reduction < 0:
         st.warning(
@@ -661,7 +734,7 @@ def render_healing_progress() -> None:
         )
 
     st.divider()
-    st.markdown("#### Simple Experimental Healing Time Estimator")
+    st.markdown("#### Experimental Healing Time Estimator (Cases A / B / C)")
     st.markdown(
         '<span class="badge-tech">Mathematical Model: Linear Trend Regression (Experimental)</span>',
         unsafe_allow_html=True,
@@ -677,31 +750,56 @@ def render_healing_progress() -> None:
             step=0.25 if unit_label == "cm²" else 50.0,
         )
 
-    est = estimate_healing_timeline(dates=dates, areas=areas, target_area=target_area)
+    est = estimate_healing_timeline(
+        dates=dates,
+        areas=areas,
+        target_area=target_area,
+        redness_scores=redness_scores,
+    )
 
     with est_col2:
+        st.write(f"**Confidence Level:** `{est.get('confidence_label', 'Experimental')}`")
         if est["avg_daily_change"] is not None:
             st.write(
-                f"**Observed average daily change:** `{est['avg_daily_change']:+.3f} {unit_label}/day`"
+                f"**Observed average daily area change:** `{est['avg_daily_change']:+.3f} {unit_label}/day`"
+            )
+        if est.get("redness_change") is not None:
+            st.write(
+                f"**Redness score change (initial → latest):** `{est['redness_change']:+.1f} pts`"
             )
         if est["reliable"]:
-            st.success(est["message"])
+            if est.get("case") == "CASE_B_TWO":
+                st.warning(est["message"])
+            else:
+                st.success(est["message"])
         else:
             st.info(est["message"])
         st.caption(
-            "Disclaimer: This is an experimental mathematical estimate based on a simple linear trend. "
-            "It is NOT a medical prediction or guaranteed healing date."
+            "Disclaimer: Any projected date is an experimental mathematical extrapolation, "
+            "NOT a clinically validated healing date."
         )
 
-    fig = build_healing_progress_figure(
-        dates=dates,
-        areas=areas,
-        unit_label=unit_label,
-        trend_dates=est.get("trend_dates"),
-        trend_areas=est.get("trend_areas"),
-        title=f"Healing Progress — {p_id} | {w_id}",
-    )
-    st.plotly_chart(fig, use_container_width=True)
+    g1, g2 = st.columns(2)
+    with g1:
+        fig = build_healing_progress_figure(
+            dates=dates,
+            areas=areas,
+            unit_label=unit_label,
+            trend_dates=est.get("trend_dates"),
+            trend_areas=est.get("trend_areas"),
+            title=f"Wound Area vs Time — {p_id} | {w_id}",
+        )
+        st.plotly_chart(fig, use_container_width=True)
+    with g2:
+        if valid_red:
+            red_fig = build_redness_trend_figure(
+                dates=dates,
+                redness_scores=redness_scores,
+                title=f"Redness Score vs Time — {p_id} | {w_id}",
+            )
+            st.plotly_chart(red_fig, use_container_width=True)
+        else:
+            st.info("No redness scores recorded for this wound yet.")
 
 
 # ===========================================================================
@@ -763,36 +861,42 @@ def render_image_comparison() -> None:
         ov_init = create_overlay_image(init_rgb, seg_init["mask"], seg_init["contour"])
         ov_follow = create_overlay_image(follow_rgb, seg_follow["mask"], seg_follow["contour"])
 
+        red_init = compute_wound_redness_score(init_rgb, seg_init["mask"])
+        red_follow = compute_wound_redness_score(follow_rgb, seg_follow["mask"])
+
         m_init = measure_wound(
             seg_init["mask"],
             seg_init["contour"],
             confident=bool(seg_init.get("confident", True)),
             uncertainty_note=seg_init.get("warning"),
+            redness_score=float(red_init["redness_score"]),
         )
         m_follow = measure_wound(
             seg_follow["mask"],
             seg_follow["contour"],
             confident=bool(seg_follow.get("confident", True)),
             uncertainty_note=seg_follow.get("warning"),
+            redness_score=float(red_follow["redness_score"]),
         )
 
         b_area = float(m_init["area_px"])
         a_area = float(m_follow["area_px"])
         pct = calculate_percentage_reduction(b_area, a_area)
+        r_diff = round(float(red_follow["redness_score"]) - float(red_init["redness_score"]), 1)
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         with c1:
             _render_metric_card(
                 "Initial Wound Area",
                 f"{b_area:.0f} px²",
-                "Uncertain boundary" if m_init["uncertain"] else "Segmented mask",
+                f"Redness: {red_init['redness_score']:.1f}/100",
                 "blue",
             )
         with c2:
             _render_metric_card(
                 "Follow-up Wound Area",
                 f"{a_area:.0f} px²",
-                "Uncertain boundary" if m_follow["uncertain"] else "Segmented mask",
+                f"Redness: {red_follow['redness_score']:.1f}/100",
                 "teal",
             )
         with c3:
@@ -802,6 +906,8 @@ def render_image_comparison() -> None:
                 _render_metric_card("Area Reduction", f"{pct:.1f}%", "Geometric surface area decrease", "lavender")
             else:
                 _render_metric_card("Area Increase", f"+{abs(pct):.1f}%", "Geometric surface area increase", "default")
+        with c4:
+            _render_metric_card("Redness Change", f"{r_diff:+.1f} pts", "Follow-up vs initial", "default")
 
         if m_init["uncertain"] or m_follow["uncertain"]:
             st.warning(
@@ -956,6 +1062,8 @@ def render_reports_and_history() -> None:
                     "Category": o["wound_category"] or "—",
                     "Area (px²)": round(o["area_px"], 1),
                     "Area (cm²)": round(o["area_cm2"], 2) if o["area_cm2"] is not None else None,
+                    "Redness (0-100)": round(o["redness_score"], 1) if o.get("redness_score") is not None else None,
+                    "Status": o.get("monitoring_status") or "—",
                     "Method": o["segmentation_method"],
                     "Data Type": "Synthetic Demo" if o.get("is_synthetic") else "User",
                 }
