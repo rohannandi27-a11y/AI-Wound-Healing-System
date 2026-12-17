@@ -507,6 +507,22 @@ def segment_wound_auto(
         final_contour = best_contour
         final_mask = coarse_mask
 
+    # Post-segmentation healthy-skin exclusion: remove any edge/gap pixels inside
+    # the mask that are indistinguishable from surrounding healthy skin so area
+    # calculation counts ONLY the wound region.
+    healthy_skin_like = (a_norm_ch < (skin_a_base + 3.0)) & (delta_e_skin < 9.0)
+    trimmed_mask = np.where((final_mask > 0) & (~healthy_skin_like), 255, 0).astype(np.uint8)
+    k_trim = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    trimmed_mask = cv2.morphologyEx(trimmed_mask, cv2.MORPH_OPEN, k_trim, iterations=1)
+    if np.count_nonzero(trimmed_mask) >= min_area:
+        trim_contours, _ = cv2.findContours(
+            trimmed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        if trim_contours:
+            final_contour = max(trim_contours, key=cv2.contourArea)
+            final_mask = np.zeros((height, width), dtype=np.uint8)
+            cv2.drawContours(final_mask, [final_contour], -1, 255, thickness=cv2.FILLED)
+
     final_area = float(np.count_nonzero(final_mask))
     area_ratio = final_area / total_pixels
 
