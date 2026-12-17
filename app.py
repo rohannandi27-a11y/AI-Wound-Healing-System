@@ -36,8 +36,10 @@ from src.image_processing import (
     segment_wound_manual_ellipse,
 )
 from src.measurements import (
+    analyze_observation_history,
     calculate_percentage_reduction,
     compute_monitoring_status,
+    generate_care_guidance,
     measure_wound,
 )
 from src.report_generator import generate_wound_pdf_report
@@ -618,10 +620,16 @@ def render_new_wound_analysis() -> None:
         area_disp = f"{meas['area_cm2']:.2f} cm²" if meas["calibrated"] else f"{meas['area_px']:.0f} px²"
         _render_metric_card("1. Measured Wound Area", area_disp, "Physical/pixel mask area", "teal")
     with ind2:
+        red_sub = (
+            f"{red_info['redness_label']} · "
+            f"Int {red_info.get('intensity_score', 0):.0f} | "
+            f"Cov {red_info.get('coverage_pct', 0):.0f}% | "
+            f"Ctr {red_info.get('contrast_score', 0):.0f}"
+        )
         _render_metric_card(
             "2. Redness Score (0–100)",
             f"{red_info['redness_score']:.1f} / 100",
-            str(red_info["redness_label"]),
+            red_sub,
             "lavender",
         )
     with ind3:
@@ -701,37 +709,57 @@ def render_healing_progress() -> None:
     latest_red = valid_red[-1] if valid_red else None
     red_change = round(valid_red[-1] - valid_red[0], 1) if len(valid_red) >= 2 else None
 
-    mon = compute_monitoring_status(
-        area_pct_reduction=pct_reduction,
-        redness_score=latest_red,
-        redness_change=red_change,
-    )
+    mon_analysis = analyze_observation_history(observations)
+    guidance = generate_care_guidance(mon_analysis)
 
     c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
-        _render_metric_card("Initial Wound Area", f"{initial_area:.2f} {unit_label}", dates[0], "blue")
+        prev_txt = (
+            f"{mon_analysis['prev_area']:.2f} {unit_label}"
+            if mon_analysis["prev_area"] is not None
+            else f"{initial_area:.2f} {unit_label}"
+        )
+        prev_sub = "Previous obs." if mon_analysis["prev_area"] is not None else dates[0]
+        _render_metric_card("Previous / Initial Area", prev_txt, prev_sub, "blue")
     with c2:
-        _render_metric_card("Latest Wound Area", f"{latest_area:.2f} {unit_label}", dates[-1], "teal")
+        _render_metric_card("Current Wound Area", f"{latest_area:.2f} {unit_label}", dates[-1], "teal")
     with c3:
-        if pct_reduction is None:
-            _render_metric_card("Area Change", "—", "Insufficient data", "default")
-        elif pct_reduction >= 0:
-            _render_metric_card("Area Reduction", f"{pct_reduction:.1f}%", "Wound area decreased", "lavender")
+        chg = mon_analysis.get("area_change_pct")
+        if chg is None:
+            _render_metric_card("Area Change", "—", "Needs 2+ obs.", "default")
+        elif chg <= 0:
+            _render_metric_card("Area Change (vs Prev)", f"{chg:+.1f}%", "Area decreased", "lavender")
         else:
-            _render_metric_card("Area Increased", f"+{abs(pct_reduction):.1f}%", "Measured area increased", "default")
+            _render_metric_card("Area Change (vs Prev)", f"{chg:+.1f}%", "Area increased", "default")
     with c4:
         if latest_red is not None:
-            chg_txt = f"{red_change:+.1f} vs initial" if red_change is not None else "Single reading"
-            _render_metric_card("Redness Score", f"{latest_red:.1f} / 100", chg_txt, "lavender")
+            r_chg = mon_analysis.get("redness_change_pct")
+            chg_txt = f"{r_chg:+.1f}% vs prev" if r_chg is not None else "Single reading"
+            _render_metric_card("Redness Score (0–100)", f"{latest_red:.1f} / 100", chg_txt, "lavender")
         else:
             _render_metric_card("Redness Score", "—", "Not recorded", "default")
     with c5:
-        _render_metric_card("Monitoring Status", mon["status"], f"{len(observations)} obs.", "default")
-
-    if pct_reduction is not None and pct_reduction < 0:
-        st.warning(
-            f"Measured wound area has **increased by {abs(pct_reduction):.1f}%** compared to the initial observation."
+        _render_metric_card(
+            "Monitoring Status",
+            mon_analysis["status"],
+            f"Confidence: {mon_analysis['confidence']}",
+            "default",
         )
+
+    # Prominent Monitoring Summary & Recommended Care and Next Steps
+    status_val = mon_analysis["status"]
+    if status_val in ("NEEDS ATTENTION", "MIXED TREND"):
+        st.warning(f"**{status_val}** — {mon_analysis['summary']}")
+    elif status_val == "IMPROVING TREND":
+        st.success(f"**{status_val}** — {mon_analysis['summary']}")
+    else:
+        st.info(f"**{status_val}** — {mon_analysis['summary']}")
+
+    with st.expander(f"📋 {guidance['heading']} ({status_val})", expanded=True):
+        st.write(guidance["explanation"])
+        for step_item in guidance["next_steps"]:
+            st.markdown(f"- {step_item}")
+        st.caption(guidance["disclaimer"])
 
     st.divider()
     st.markdown("#### Experimental Healing Time Estimator (Cases A / B / C)")

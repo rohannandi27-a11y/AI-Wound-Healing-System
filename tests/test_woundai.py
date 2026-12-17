@@ -27,8 +27,10 @@ from src.image_processing import (
     segment_wound_manual_ellipse,
 )
 from src.measurements import (
+    analyze_observation_history,
     calculate_percentage_reduction,
     compute_monitoring_status,
+    generate_care_guidance,
     measure_wound,
 )
 from src.report_generator import generate_wound_pdf_report
@@ -132,6 +134,31 @@ def test_segmentation_handles_lighting_and_skin_tones():
             assert 1500 < area < 25000
 
 
+def test_segmentation_includes_lighter_pinkish_surrounding_region():
+    """
+    Verify that when a wound has a small dark-red center surrounded by a
+    larger lighter red/pinkish wound region, segmentation captures the
+    complete visible wound rather than only the dark-red center.
+    """
+    import cv2
+
+    width, height = 480, 360
+    img = np.full((height, width, 3), (225, 190, 165), dtype=np.uint8)
+    # Outer lighter pinkish wound bed (~12,500 px)
+    cv2.ellipse(img, (240, 180), (80, 50), 0, 0, 360, (212, 132, 126), -1)
+    # Smaller dark-red center (~1,800 px)
+    cv2.ellipse(img, (240, 180), (30, 19), 0, 0, 360, (145, 38, 42), -1)
+    img = cv2.GaussianBlur(img, (5, 5), 0)
+
+    seg = segment_wound_auto(img, sensitivity=50)
+    assert seg["contour"] is not None
+    mask_area = np.count_nonzero(seg["mask"])
+    # Dark center alone is ~1,800 px; full pinkish+dark wound is ~12,500 px.
+    # Must capture substantially more than just the dark-red center.
+    assert mask_area > 7500
+    assert mask_area < 20000
+
+
 def test_uncertain_measurement_labelled_on_blank_skin():
     """A uniform skin image with no wound should be flagged as uncertain."""
     blank_skin = np.full((300, 400, 3), (220, 185, 162), dtype=np.uint8)
@@ -175,6 +202,125 @@ def test_controlled_followup_pair_approx_50_percent_reduction():
     pct_red = calculate_percentage_reduction(m_init["area_px"], m_follow["area_px"])
     assert pct_red is not None
     assert 38.0 <= pct_red <= 62.0
+
+
+def test_redness_consistency_area_independence_and_quality():
+    """
+    Test:
+      1. Higher redness produces a higher score under comparable conditions.
+      2. Larger area with lower redness scores LOWER than smaller area with higher redness.
+      3. Poor lighting (overexposed/dark) triggers low-confidence quality warnings.
+    """
+    import cv2
+
+    # Base skin image
+    skin = (225, 190, 165)
+
+    # Large area, low/pale redness
+    img_large_pale = np.full((300, 400, 3), skin, dtype=np.uint8)
+    mask_large = np.zeros((300, 400), dtype=np.uint8)
+    cv2.ellipse(img_large_pale, (200, 150), (85, 60), 0, 0, 360, (218, 165, 152), -1)
+    cv2.ellipse(mask_large, (200, 150), (85, 60), 0, 0, 360, 255, -1)
+
+    # Small area, intense redness
+    img_small_intense = np.full((300, 400, 3), skin, dtype=np.uint8)
+    mask_small = np.zeros((300, 400), dtype=np.uint8)
+    cv2.ellipse(img_small_intense, (200, 150), (32, 24), 0, 0, 360, (175, 40, 45), -1)
+    cv2.ellipse(mask_small, (200, 150), (32, 24), 0, 0, 360, 255, -1)
+
+    r_large_pale = compute_wound_redness_score(img_large_pale, mask_large)
+    r_small_intense = compute_wound_redness_score(img_small_intense, mask_small)
+
+    assert r_small_intense["redness_score"] > r_large_pale["redness_score"]
+    assert r_small_intense["low_confidence"] is False
+
+    # Poor lighting: very dark/underexposed
+    img_dark = np.full((300, 400, 3), 18, dtype=np.uint8)
+    r_dark = compute_wound_redness_score(img_dark, mask_small)
+    assert r_dark["low_confidence"] is True
+    assert r_dark["quality_warning"] is not None
+
+
+def test_intelligent_monitoring_all_categories_and_care_guidance():
+    """
+    Test:
+      - 1 observation -> INSUFFICIENT DATA
+      - Area increasing while redness decreases -> MIXED TREND
+      - Both area and redness increasing -> NEEDS ATTENTION
+      - Both area and redness decreasing -> IMPROVING TREND
+      - Stable measurements -> NO CLEAR CHANGE
+      - Poor quality -> INSUFFICIENT DATA
+      - Personalized care guidance safety restrictions
+    """
+    # 1. Only one observation
+    res_one = analyze_observation_history(
+        [{"area_px": 1000, "calibrated": False, "redness_score": 55.0}]
+    )
+    assert res_one["status"] == "INSUFFICIENT DATA"
+
+    # 2. Area increasing (+12%) while redness decreases (-18%) -> MIXED TREND
+    res_mixed = analyze_observation_history(
+        [
+            {"area_px": 1000, "calibrated": False, "redness_score": 60.0},
+            {"area_px": 1120, "calibrated": False, "redness_score": 49.2},
+        ]
+    )
+    assert res_mixed["status"] == "MIXED TREND"
+    assert "12.0%" in res_mixed["summary"]
+    assert "18.0%" in res_mixed["summary"]
+
+    # 3. Both area and redness increasing -> NEEDS ATTENTION
+    res_att = analyze_observation_history(
+        [
+            {"area_px": 1000, "calibrated": False, "redness_score": 40.0},
+            {"area_px": 1200, "calibrated": False, "redness_score": 62.0},
+        ]
+    )
+    assert res_att["status"] == "NEEDS ATTENTION"
+
+    # 4. Both area and redness decreasing across multiple observations -> IMPROVING TREND
+    res_imp = analyze_observation_history(
+        [
+            {"area_px": 1200, "calibrated": False, "redness_score": 68.0},
+            {"area_px": 950, "calibrated": False, "redness_score": 55.0},
+            {"area_px": 700, "calibrated": False, "redness_score": 42.0},
+        ]
+    )
+    assert res_imp["status"] == "IMPROVING TREND"
+
+    # 5. Stable measurements -> NO CLEAR CHANGE
+    res_stable = analyze_observation_history(
+        [
+            {"area_px": 1000, "calibrated": False, "redness_score": 45.0},
+            {"area_px": 1010, "calibrated": False, "redness_score": 46.0},
+        ]
+    )
+    assert res_stable["status"] == "NO CLEAR CHANGE"
+
+    # 6. Poor quality warning -> INSUFFICIENT DATA
+    res_poor = analyze_observation_history(
+        [
+            {"area_px": 1000, "calibrated": False, "redness_score": 45.0},
+            {
+                "area_px": 800,
+                "calibrated": False,
+                "redness_score": 20.0,
+                "quality_warning": "Underexposed",
+            },
+        ]
+    )
+    assert res_poor["status"] == "INSUFFICIENT DATA"
+
+    # 7. Personalized care guidance safety restrictions
+    import re
+
+    for res in (res_one, res_mixed, res_att, res_imp, res_stable):
+        g = generate_care_guidance(res)
+        assert g["heading"] == "Recommended Care and Next Steps"
+        full_text = (g["explanation"] + " " + " ".join(g["next_steps"])).lower()
+        assert not re.search(r"\bmassage\b", full_text)
+        assert not re.search(r"\bice\b", full_text)
+        assert not re.search(r"\bantibiotic\b", full_text)
 
 
 def test_redness_score_and_monitoring_status():

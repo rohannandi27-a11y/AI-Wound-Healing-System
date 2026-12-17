@@ -397,34 +397,88 @@ def segment_wound_auto(
     cv2.drawContours(coarse_mask, [best_contour], -1, 255, thickness=cv2.FILLED)
 
     # Expand from the high-confidence wound core to include the full surrounding
-    # wound bed / erythema (e.g., scattered abrasion scratches) without jumping
-    # to distant fingers or shadows.
+    # lighter-red and pinkish wound bed (not just the darkest central portion),
+    # while stopping at healthy surrounding skin.
     bx, by, bw, bh = cv2.boundingRect(best_contour)
-    expand_radius = max(18, int(max(bw, bh) * 0.95))
+    expand_radius = min(
+        int(min(height, width) * 0.25),
+        max(28, int(max(bw, bh) * 1.10), int(min(height, width) * 0.12)),
+    )
     k_exp = (expand_radius * 2) | 1
     exp_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_exp, k_exp))
     local_zone = cv2.dilate(coarse_mask, exp_kernel, iterations=1) > 0
 
-    # Measure healthy skin baseline redness just outside the local zone
-    outer_ring = (cv2.dilate(coarse_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_exp + 30, k_exp + 30)), iterations=1) > 0) & (~local_zone)
+    # Measure healthy skin baseline (LAB + HSV) just outside the local zone
+    outer_ring = (
+        cv2.dilate(
+            coarse_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_exp + 36, k_exp + 36)),
+            iterations=1,
+        )
+        > 0
+    ) & (~local_zone)
+
+    hsv_norm = cv2.cvtColor(norm_rgb, cv2.COLOR_RGB2HSV)
+    h_norm_ch = hsv_norm[:, :, 0]
+    s_norm_ch = hsv_norm[:, :, 1].astype(np.float32)
+    l_norm_ch = lab_norm[:, :, 0].astype(np.float32)
+    b_norm_ch = lab_norm[:, :, 2].astype(np.float32)
+
     if np.any(outer_ring):
-        skin_a_base = float(np.percentile(a_norm_ch[outer_ring], 70))
+        ring_a_vals = a_norm_ch[outer_ring]
+        ring_s_vals = s_norm_ch[outer_ring]
+        skin_mask_ring = (ring_a_vals >= 132.0) & (ring_s_vals >= 22.0)
+        if np.any(skin_mask_ring):
+            skin_a_base = float(np.median(ring_a_vals[skin_mask_ring]))
+            skin_l_base = float(np.median(l_norm_ch[outer_ring][skin_mask_ring]))
+            skin_b_base = float(np.median(b_norm_ch[outer_ring][skin_mask_ring]))
+            skin_s_base = float(np.median(ring_s_vals[skin_mask_ring]))
+        else:
+            skin_a_base = float(np.median(ring_a_vals))
+            skin_l_base = float(np.median(l_norm_ch[outer_ring]))
+            skin_b_base = float(np.median(b_norm_ch[outer_ring]))
+            skin_s_base = float(np.median(ring_s_vals))
     else:
         skin_a_base = float(np.median(a_norm_ch))
+        skin_l_base = float(np.median(l_norm_ch))
+        skin_b_base = float(np.median(b_norm_ch))
+        skin_s_base = float(np.median(s_norm_ch))
 
-    # Include nearby pixels that are meaningfully redder than surrounding healthy skin
-    red_thresh_local = skin_a_base + max(9.0, 15.0 - 6.0 * sens_norm)
+    # Multi-cue inclusion for lighter red and pinkish wound regions:
+    # 1. LAB redness excess above healthy skin (adaptive to sensitivity)
+    a_excess_thresh = max(4.5, 9.5 - 4.5 * sens_norm)
+    is_redder = a_norm_ch >= (skin_a_base + a_excess_thresh)
+
+    # 2. Pinkish/light-red tissue: red/pink HSV hue + elevated saturation + mild LAB shift
+    is_red_hue = (h_norm_ch <= 18) | (h_norm_ch >= 160)
+    is_pinkish = (
+        is_red_hue
+        & (s_norm_ch >= max(28.0, skin_s_base + 8.0))
+        & (a_norm_ch >= (skin_a_base + max(3.0, a_excess_thresh * 0.65)))
+    )
+
+    # 3. LAB color distance from surrounding healthy skin paired with mild redness
+    delta_e_skin = np.sqrt(
+        (l_norm_ch - skin_l_base) ** 2
+        + (a_norm_ch - skin_a_base) ** 2
+        + (b_norm_ch - skin_b_base) ** 2
+    )
+    is_distinct_wound_tone = (delta_e_skin >= max(10.0, 16.0 - 6.0 * sens_norm)) & (
+        a_norm_ch >= (skin_a_base + 3.0)
+    )
+
     nearby_wound = np.where(
-        local_zone & ((a_norm_ch >= red_thresh_local) | (anomaly_search >= base_thresh * 0.80)),
+        local_zone
+        & (is_redder | is_pinkish | is_distinct_wound_tone | (anomaly_search >= base_thresh * 0.60)),
         255,
         0,
     ).astype(np.uint8)
     nearby_wound = cv2.bitwise_or(nearby_wound, coarse_mask)
-    k_bridge = max(7, (min(height, width) // 45) | 1)
+    k_bridge = max(7, (min(height, width) // 42) | 1)
     bridge_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bridge, k_bridge))
     nearby_wound = cv2.morphologyEx(nearby_wound, cv2.MORPH_CLOSE, bridge_kernel, iterations=2)
 
-    # Keep only the component(s) connected to the winning wound core
+    # Keep component(s) connected to or immediately adjacent to the winning wound core
     num_lbl, lbl_map = cv2.connectedComponents(nearby_wound)
     seed_labels = set(np.unique(lbl_map[coarse_mask > 0])) - {0}
     if seed_labels:
@@ -582,31 +636,56 @@ def compute_wound_redness_score(
 ) -> Dict[str, object]:
     """
     Calculate an independent normalized wound redness score (0 to 100) using
-    LAB and HSV color spaces strictly inside the segmented wound mask.
+    three separate LAB and HSV features strictly inside the segmented wound mask:
+
+        Redness Score = 0.40 * Intensity + 0.30 * Coverage + 0.30 * Contrast
+
+    Where:
+      1. Intensity (0-100): Uses 75th and 90th percentile LAB 'a' and HSV
+         saturation inside the mask so small intense red regions are not diluted.
+      2. Coverage (0-100): Percentage of pixels inside the segmented mask
+         showing clear reddish/pinkish hue and saturation.
+      3. Contrast (0-100): Difference between wound upper-quartile redness
+         (LAB 'a' p75) and the surrounding unaffected skin ring median 'a'.
 
     IMPORTANT:
     - Does NOT modify the segmented wound mask or physical wound area.
-    - Redness alone is NOT proof of infection or a predictor of healing duration.
+    - Experimental image-based indicator only; NOT proof of inflammation or
+      a medical diagnosis.
     """
     if mask is None or np.count_nonzero(mask) < 20:
         return {
             "redness_score": 0.0,
             "redness_label": "Insufficient Data",
+            "intensity_score": 0.0,
+            "coverage_pct": 0.0,
+            "contrast_score": 0.0,
+            "low_confidence": True,
             "quality_warning": "Wound region is empty or too small (<20 px) for reliable redness analysis.",
         }
 
     mask_bool = mask > 0
-    lab = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2LAB)
-    l_ch, a_ch, _ = cv2.split(lab)
 
-    hsv = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2HSV)
+    # Gentle lighting normalization so comparable wounds under slightly different
+    # white balance or brightness are scored consistently, while still checking raw exposure.
+    raw_lab = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2LAB)
+    raw_l_vals = raw_lab[:, :, 0][mask_bool]
+    mean_raw_l = float(np.mean(raw_l_vals))
+    overexposed_frac = float(np.mean(raw_l_vals > 238))
+    underexposed_frac = float(np.mean(raw_l_vals < 32))
+
+    norm_rgb = _normalize_lighting(rgb_image)
+    lab = cv2.cvtColor(norm_rgb, cv2.COLOR_RGB2LAB)
+    _, a_ch, _ = cv2.split(lab)
+
+    hsv = cv2.cvtColor(norm_rgb, cv2.COLOR_RGB2HSV)
     h_ch, s_ch, _ = cv2.split(hsv)
 
-    mean_l = float(np.mean(l_ch[mask_bool]))
-    mean_a = float(np.mean(a_ch[mask_bool]))
-    mean_s = float(np.mean(s_ch[mask_bool]))
+    a_vals = a_ch[mask_bool].astype(np.float32)
+    h_vals = h_ch[mask_bool]
+    s_vals = s_ch[mask_bool].astype(np.float32)
 
-    # Surrounding healthy skin ring baseline (helps normalize across skin tones)
+    # Surrounding unaffected skin ring baseline
     height, width = rgb_image.shape[:2]
     k_ring = max(9, (min(height, width) // 25) | 1)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_ring, k_ring))
@@ -614,22 +693,35 @@ def compute_wound_redness_score(
     ring_only = (ring_mask > 0) & (~mask_bool)
     if np.any(ring_only):
         ring_a = float(np.median(a_ch[ring_only]))
-        a_excess = max(0.0, mean_a - ring_a)
     else:
-        a_excess = max(0.0, mean_a - 128.0)
+        ring_a = 128.0
 
-    # 1. LAB 'a' component (combines absolute redness above neutral and relative skin excess)
-    abs_a_norm = min(1.0, max(0.0, (mean_a - 128.0) / 42.0))
-    rel_a_norm = min(1.0, max(0.0, a_excess / 28.0))
-    lab_component = 0.6 * abs_a_norm + 0.4 * rel_a_norm
+    # --- Feature 1: Redness Intensity (0-100, upper percentiles avoid dilution) ---
+    a_p75 = float(np.percentile(a_vals, 75))
+    a_p90 = float(np.percentile(a_vals, 90))
+    a_peak_blend = 0.55 * a_p75 + 0.45 * a_p90
+    a_intensity_norm = min(1.0, max(0.0, (a_peak_blend - 130.0) / 42.0))
 
-    # 2. HSV red/pink hue fraction & saturation component
-    h_vals = h_ch[mask_bool]
-    red_hue_fraction = float(np.mean((h_vals <= 18) | (h_vals >= 160)))
-    sat_norm = min(1.0, max(0.0, mean_s / 180.0))
-    hsv_component = red_hue_fraction * (0.4 + 0.6 * sat_norm)
+    red_hue_mask = (h_vals <= 18) | (h_vals >= 160)
+    if np.any(red_hue_mask):
+        s_p75 = float(np.percentile(s_vals[red_hue_mask], 75))
+    else:
+        s_p75 = float(np.percentile(s_vals, 75)) * 0.35
+    sat_intensity_norm = min(1.0, max(0.0, s_p75 / 175.0))
+    intensity_score = (0.70 * a_intensity_norm + 0.30 * sat_intensity_norm) * 100.0
 
-    raw_score = (0.65 * lab_component + 0.35 * hsv_component) * 100.0
+    # --- Feature 2: Redness Coverage % (0-100) ---
+    # Pixels that have clear reddish/pinkish hue + saturation or strong LAB 'a'
+    red_pixel_mask = (red_hue_mask & (s_vals >= 40.0) & (a_vals >= 136.0)) | (
+        a_vals >= max(142.0, ring_a + 8.0)
+    )
+    coverage_pct = float(np.mean(red_pixel_mask)) * 100.0
+
+    # --- Feature 3: Redness Contrast vs. Nearby Unaffected Skin (0-100) ---
+    a_contrast = max(0.0, a_p75 - ring_a)
+    contrast_score = min(1.0, a_contrast / 30.0) * 100.0
+
+    raw_score = 0.40 * intensity_score + 0.30 * coverage_pct + 0.30 * contrast_score
     redness_score = round(float(np.clip(raw_score, 0.0, 100.0)), 1)
 
     if redness_score >= 65.0:
@@ -640,20 +732,27 @@ def compute_wound_redness_score(
         redness_label = "Low Redness"
 
     quality_warning = None
-    if mean_l > 235.0:
+    low_confidence = False
+    if mean_raw_l > 232.0 or overexposed_frac > 0.35:
+        low_confidence = True
         quality_warning = (
-            "Image quality warning: wound region appears overexposed (glare); "
-            "redness score may be underestimated."
+            "Low-confidence redness warning: wound region is overexposed (bright glare); "
+            "reliable comparison is not possible."
         )
-    elif mean_l < 38.0:
+    elif mean_raw_l < 40.0 or underexposed_frac > 0.40:
+        low_confidence = True
         quality_warning = (
-            "Image quality warning: wound region is very dark/underexposed; "
-            "redness score may be inaccurate."
+            "Low-confidence redness warning: wound region is very dark/underexposed (heavy shadow); "
+            "reliable comparison is not possible."
         )
 
     return {
         "redness_score": redness_score,
         "redness_label": redness_label,
+        "intensity_score": round(intensity_score, 1),
+        "coverage_pct": round(coverage_pct, 1),
+        "contrast_score": round(contrast_score, 1),
+        "low_confidence": low_confidence,
         "quality_warning": quality_warning,
     }
 
