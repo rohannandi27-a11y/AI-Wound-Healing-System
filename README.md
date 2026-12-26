@@ -1,51 +1,84 @@
-# WoundAI – Wound Measurement and Healing Progress Tracker
+# WoundAI - Wound Measurement & Healing Progress Tracker
 
-**WoundAI** is a beginner-friendly educational engineering prototype built for a first-year AI Engineering Learning (EL) project. It analyses wound photographs, estimates wound area and dimensions, tracks changes over time in SQLite, plots interactive healing progress graphs, provides an experimental mathematical healing timeline, and exports PDF reports.
+Hi! This is our 1st-year AI Engineering Learning (EL) project.  
+**WoundAI** is a simple Python + Streamlit web app that takes a photo of a wound (either uploaded or from a live camera), detects the wound boundary using OpenCV, measures its area and redness separately, and tracks how those numbers change over multiple dates.
 
-> **Medical Disclaimer:** WoundAI is an educational engineering prototype and is **not** a clinically validated diagnostic or medical decision-making system. It does not diagnose infections or guarantee healing dates.
-
----
-
-## Features
-
-1. **Dashboard:** Overview metrics (total wounds, total observations, latest area, percentage change), recent analyses, and a healing progress chart.
-2. **New Wound Analysis:** Upload JPG/JPEG/PNG images (or test with synthetic sample images), run automatic OpenCV boundary detection, refine manually via ROI or elliptical boundary correction, optionally calibrate with a reference object (`cm`), and save to history.
-3. **Healing Progress:** Track area changes over time for any wound ID, compute percentage area reduction, and view an interactive Plotly graph with an experimental linear-trend timeline.
-4. **Image Comparison:** Side-by-side Before & After comparison of original photographs, detected boundaries, and percentage area change.
-5. **Reports and History:** Generate and download a PDF report (metadata, measurements, chart, images, disclaimer) and manage stored observations.
+> **Important Note:** This is a college engineering prototype built for learning purposes. It is **not** a medical or clinical tool, it does not diagnose infections, and any healing dates shown are just basic math estimates.
 
 ---
 
-## Technology Stack (Simple & Transparent)
+## Why we built it this way
 
-- **Interface:** Streamlit (`app.py`, light healthcare theme)
-- **Image Processing (Non-AI):** OpenCV (`src/image_processing.py`) — LAB/HSV color-space thresholding, Gaussian blur, morphological filtering, and contour detection
-- **Calculations & Estimation:** NumPy (`src/measurements.py`, `src/estimator.py`) — pixel geometry, calibration scaling, and simple linear regression
-- **Image Handling:** Pillow (`PIL`)
-- **Interactive Graphs:** Plotly (`src/charts.py`)
-- **Storage:** SQLite (`src/database.py`, persisted in `data/woundai.db` & `data/images/`)
-- **PDF Reports:** `fpdf2` (`src/report_generator.py`)
+Instead of using heavy deep learning models or paid APIs, we kept the project simple and easy to understand and explain:
+- **OpenCV (`src/image_processing.py`)** handles the image processing (lighting normalization, LAB/HSV color contrast, GrabCut boundary cleanup, and checking that the wound is actually on skin).
+- **NumPy (`src/measurements.py`, `src/estimator.py`)** handles pixel-to-cm calibration, the 0–100 redness score, percentage changes, and a simple linear-trend healing estimator.
+- **SQLite (`src/database.py`)** saves all observations locally in `data/woundai.db` so data doesn't disappear when you restart the app.
+- **Plotly & fpdf2 (`src/charts.py`, `src/report_generator.py`)** make the interactive area/redness graphs and downloadable PDF reports.
 
 ---
 
-## Installation & Running Locally
+## What the app can do
+
+1. **Dashboard:** Shows total wounds, total saved observations, latest area, and recent analyses.
+2. **New Wound Analysis:**
+   - Choose between **Upload Wound Image**, **Open Live Camera**, or a **Synthetic Sample** for testing.
+   - Automatically detects the wound on skin (or shows an error if no wound on skin is found).
+   - Lets you switch to **Manual Boundary Correction** if the automatic outline needs adjustment.
+   - Optional reference-object calibration (`cm`) to convert `px²` into `cm²`.
+   - Calculates **Wound Area** and **Redness Score (0–100)** separately, plus a **Monitoring Status**.
+3. **Healing Progress:**
+   - Plots **Area vs Time** and **Redness vs Time** graphs.
+   - Shows a natural-language summary comparing the latest observation with the previous one, along with **Recommended Care and Next Steps** (general educational info only).
+   - Runs a simple linear-trend healing estimator (handles 1, 2, or 3+ observations without inventing dates when the wound isn't shrinking).
+4. **Image Comparison:** Compare Before & After photos side by side (either from saved history or by uploading two photos directly).
+5. **Reports and History:** Download a PDF summary report and view/delete saved records.
+
+---
+
+## Project Files
+
+```text
+├── app.py                  # Main Streamlit app (5 navigation tabs)
+├── src/
+│   ├── image_processing.py # OpenCV segmentation, skin check, & redness score
+│   ├── measurements.py     # Area/perimeter/dimensions, monitoring status, care tips
+│   ├── estimator.py        # Simple linear regression healing estimator (Cases A/B/C)
+│   ├── charts.py           # Plotly area & redness graphs + chart image for PDF
+│   ├── database.py         # SQLite storage & safe schema migration
+│   ├── report_generator.py # Generates downloadable PDF reports
+│   └── sample_data.py      # Creates synthetic demo wound data
+├── tests/
+│   └── test_woundai.py     # Unit tests (17 tests)
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## How to run it locally
 
 ```bash
 # 1. Create and activate a virtual environment
 python3 -m venv .venv
-source .venv/bin/activate   # On Windows: .venv\Scripts\activate
+source .venv/bin/activate      # On Windows: .venv\Scripts\activate
 
-# 2. Install dependencies
+# 2. Install the required libraries
 pip install -r requirements.txt
 
-# 3. Run the application
+# 3. Start the Streamlit app
 streamlit run app.py
+```
+
+To run the unit tests:
+
+```bash
+python -m pytest -v
 ```
 
 ---
 
-## Running Tests
+## Known Limitations
 
-```bash
-pytest -v
-```
+- Automatic segmentation uses classical OpenCV color/contrast rules, not a trained medical neural network, so very pale wounds or harsh shadows/glare can still reduce accuracy (use **Manual Boundary Correction** in those cases).
+- Physical `cm²` measurements depend on accurate reference-object calibration in the same plane as the wound.
+- The synthetic sample images included in the app are generated with code for demonstration only and are not real patient photos.
