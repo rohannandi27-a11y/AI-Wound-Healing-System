@@ -355,8 +355,13 @@ def segment_wound_auto(
         return {
             "mask": empty_mask,
             "contour": None,
+            "wound_found": False,
             "confident": False,
             "confidence_score": 0.0,
+            "error": (
+                "No visible wound could be detected on skin. Please ensure the wound is clearly "
+                "visible on a body part, adjust Sensitivity, or use Manual Boundary Correction."
+            ),
             "warning": (
                 "Automatic segmentation could not reliably detect a wound region. "
                 "Try adjusting the sensitivity slider, setting a Region of Interest, "
@@ -537,8 +542,55 @@ def segment_wound_auto(
         fg_lab = np.mean(lab_f[final_mask > 0], axis=0)
         bg_lab = np.mean(lab_f[ring_only], axis=0)
         delta_e = float(np.linalg.norm(fg_lab - bg_lab))
+        a_contrast_fg_bg = float(fg_lab[1] - bg_lab[1])
     else:
         delta_e = 0.0
+        a_contrast_fg_bg = 0.0
+
+    # Verify the detected region is actually surrounded by human skin (not a red object on a desk/wall)
+    ycrcb_norm = cv2.cvtColor(norm_rgb, cv2.COLOR_RGB2YCrCb)
+    _, cr_ch, cb_ch = cv2.split(ycrcb_norm)
+    skin_pixel_map = (
+        (cr_ch >= 130)
+        & (cr_ch <= 185)
+        & (cb_ch >= 72)
+        & (cb_ch <= 142)
+        & (lab_norm[:, :, 1] >= 129)
+        & (lab_norm[:, :, 0] >= 35)
+    )
+    ring_skin_fraction = float(np.mean(skin_pixel_map[ring_only])) if np.any(ring_only) else 0.0
+
+    if ring_skin_fraction < 0.25:
+        empty_mask = np.zeros((height, width), dtype=np.uint8)
+        return {
+            "mask": empty_mask,
+            "contour": None,
+            "wound_found": False,
+            "confident": False,
+            "confidence_score": 0.0,
+            "error": (
+                "No skin/body region with a visible wound was detected. "
+                "Ensure the photograph shows a wound on skin (not a non-skin object or background)."
+            ),
+            "warning": None,
+            "method": "OpenCV Local-Contrast & GrabCut Segmentation",
+        }
+
+    if delta_e < 10.0 or a_contrast_fg_bg < 4.0:
+        empty_mask = np.zeros((height, width), dtype=np.uint8)
+        return {
+            "mask": empty_mask,
+            "contour": None,
+            "wound_found": False,
+            "confident": False,
+            "confidence_score": 0.0,
+            "error": (
+                "No visible wound was detected on the skin (insufficient contrast vs. healthy skin). "
+                "If a faint wound is present, adjust Sensitivity or use Manual Boundary Correction."
+            ),
+            "warning": None,
+            "method": "OpenCV Local-Contrast & GrabCut Segmentation",
+        }
 
     warnings = []
     confidence_score = min(1.0, delta_e / 26.0)
@@ -554,10 +606,6 @@ def segment_wound_auto(
         warnings.append("Detected region touches multiple image edges (possible background/lighting artifact).")
         confidence_score *= 0.5
 
-    if delta_e < 10.0:
-        warnings.append("Low color contrast between detected region and surrounding skin.")
-        confidence_score *= 0.6
-
     confident = len(warnings) == 0 and confidence_score >= 0.45
     warning_msg = None
     if not confident:
@@ -572,8 +620,10 @@ def segment_wound_auto(
     return {
         "mask": final_mask,
         "contour": final_contour,
+        "wound_found": True,
         "confident": confident,
         "confidence_score": round(float(confidence_score), 2),
+        "error": None,
         "warning": warning_msg,
         "method": "OpenCV Local-Contrast & GrabCut Segmentation",
     }
@@ -606,8 +656,10 @@ def segment_wound_manual_ellipse(
     return {
         "mask": mask,
         "contour": contour,
+        "wound_found": contour is not None,
         "confident": True,
         "confidence_score": 1.0,
+        "error": None,
         "warning": None,
         "method": "Manual Elliptical Boundary Correction",
     }

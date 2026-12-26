@@ -159,8 +159,23 @@ def test_segmentation_includes_lighter_pinkish_surrounding_region():
     assert mask_area < 20000
 
 
+def test_non_skin_scene_rejected_with_error():
+    """A red object on a non-skin background (e.g. desk/wall) must not be detected as a wound."""
+    import cv2
+
+    # Cool blue-grey desk with a bright red circle (no skin)
+    non_skin = np.full((300, 400, 3), (110, 130, 155), dtype=np.uint8)
+    cv2.circle(non_skin, (200, 150), 40, (190, 35, 35), -1)
+
+    seg = segment_wound_auto(non_skin, sensitivity=52)
+    assert seg["wound_found"] is False
+    assert seg["contour"] is None
+    assert seg["error"] is not None
+    assert "skin" in seg["error"].lower()
+
+
 def test_uncertain_measurement_labelled_on_blank_skin():
-    """A uniform skin image with no wound should be flagged as uncertain."""
+    """A uniform skin image with no wound should report wound_found=False and uncertain=True."""
     blank_skin = np.full((300, 400, 3), (220, 185, 162), dtype=np.uint8)
     seg = segment_wound_auto(blank_skin, sensitivity=50)
     meas = measure_wound(
@@ -169,6 +184,7 @@ def test_uncertain_measurement_labelled_on_blank_skin():
         confident=bool(seg.get("confident", True)),
         uncertainty_note=seg.get("warning"),
     )
+    assert seg["wound_found"] is False
     assert seg["confident"] is False
     assert meas["uncertain"] is True
 

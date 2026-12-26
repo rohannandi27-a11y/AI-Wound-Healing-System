@@ -417,38 +417,47 @@ def render_new_wound_analysis() -> None:
         )
 
     with col_upload:
-        uploaded_file = st.file_uploader(
-            "Upload Wound Photograph (JPG, JPEG, PNG)",
-            type=["jpg", "jpeg", "png"],
+        input_mode = st.radio(
+            "Image Input Option",
+            ["Upload Wound Image", "Open Live Camera", "Synthetic Sample (Testing)"],
+            horizontal=True,
         )
-        use_sample = st.checkbox(
-            "Or generate a synthetic sample wound image for testing",
-            value=(uploaded_file is None and "sample_test_img" in st.session_state),
-        )
-        if use_sample and uploaded_file is None:
+        uploaded_file = None
+        camera_file = None
+        if input_mode == "Upload Wound Image":
+            uploaded_file = st.file_uploader(
+                "Upload Wound Photograph (JPG, JPEG, PNG)",
+                type=["jpg", "jpeg", "png"],
+            )
+            st.session_state.pop("sample_test_img", None)
+        elif input_mode == "Open Live Camera":
+            camera_file = st.camera_input(
+                "Capture wound photograph on skin using your camera"
+            )
+            st.session_state.pop("sample_test_img", None)
+        else:
             sample_size = st.slider("Synthetic sample wound radius (px)", 30, 95, 65)
             st.session_state["sample_test_img"] = generate_synthetic_wound_image(
                 rx=sample_size, ry=int(sample_size * 0.72), seed=305
             )
-        elif not use_sample:
-            st.session_state.pop("sample_test_img", None)
 
     rgb_image = None
     is_synthetic_upload = False
 
-    if uploaded_file is not None:
+    active_file = uploaded_file if uploaded_file is not None else camera_file
+    if active_file is not None:
         try:
-            rgb_image = load_image_from_bytes(uploaded_file.getvalue())
+            rgb_image = load_image_from_bytes(active_file.getvalue())
         except ValueError as err:
             st.error(str(err))
             return
-    elif "sample_test_img" in st.session_state:
+    elif input_mode == "Synthetic Sample (Testing)" and "sample_test_img" in st.session_state:
         rgb_image = st.session_state["sample_test_img"]
         is_synthetic_upload = True
         st.info("Using a **SYNTHETIC** sample image (includes a 2.0 cm / 80 px reference bar).")
 
     if rgb_image is None:
-        st.info("Please upload a wound photograph or enable the synthetic sample option above.")
+        st.info("Please upload a wound photograph, capture one with the live camera, or select the synthetic sample.")
         return
 
     img_h, img_w = rgb_image.shape[:2]
@@ -517,7 +526,9 @@ def render_new_wound_analysis() -> None:
             conf_pct = int(round(float(seg_result["confidence_score"]) * 100))
             st.caption(f"Segmentation Confidence Score: **{conf_pct}%** ({seg_result['method']})")
 
-        if seg_result["warning"]:
+        if seg_result.get("error"):
+            st.error(seg_result["error"])
+        elif seg_result["warning"]:
             st.warning(seg_result["warning"])
 
     # Calibration section
